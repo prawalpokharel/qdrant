@@ -252,6 +252,45 @@ def test_partial_snapshot_recreate_payload_field_index(tmp_path: pathlib.Path):
     resp = try_query_by_range(read_peer, "magic", 42, 69)
     assert_http_ok(resp)
 
+def test_partial_snapshot_recover_peer_without_all_shards(tmp_path: pathlib.Path):
+    assert_project_root()
+
+    write_peer = bootstrap_write_peer(tmp_path, shards = 3, bootstrap_points = 1_000)
+
+    # 3 shards with replication factor 1, so every read peer holds a single shard
+    read_peers = bootstrap_read_cluster(tmp_path, peers = 3)
+    bootstrap_collection(read_peers[0], shards = 3)
+    wait_collection_exists_and_active_on_all_peers(COLLECTION, read_peers)
+
+    # Enable strict mode on read peers
+    update_collection_parameters(read_peers[0], {
+        "strict_mode_config": {
+            "enabled": True,
+            "unindexed_filtering_retrieve": False,
+        }
+    })
+
+    for read_peer in read_peers:
+        wait_for_strict_mode_enabled(read_peer, COLLECTION)
+        resp = try_query_by_field(read_peer, "city", "London")
+        assert resp.status_code == 400
+
+    # Create field index on write peer, so that recovery has to update payload index schema on read peers
+    create_field_index(write_peer, "city", "keyword")
+
+    for read_peer in read_peers:
+        local_shards = get_collection_cluster_info(read_peer, COLLECTION)["local_shards"]
+        assert len(local_shards) == 1
+
+        recover_partial_snapshot_from(read_peer, write_peer, shard = local_shards[0]["shard_id"])
+
+    # Expect filtered query to succeed on every read peer, because field index exists on all shards
+    for read_peer in read_peers:
+        assert_point_consistency(write_peer, read_peer)
+
+        resp = try_query_by_field(read_peer, "city", "London")
+        assert_http_ok(resp)
+
 
 def bootstrap_peers(tmp: pathlib.Path, shards = 1, bootstrap_points = 0, recover_read = False, wait_for_green = False, write_env = None, read_env = None):
     write_peer = bootstrap_write_peer(tmp, shards, bootstrap_points, wait_for_green=wait_for_green, env=write_env)
@@ -266,7 +305,7 @@ def bootstrap_write_peer(tmp: pathlib.Path, shards = 1, bootstrap_points = 0, wa
     return write_peer
 
 def bootstrap_read_peer(tmp: pathlib.Path, shards = 1, recover_from_url: str | None = None, env = None):
-    read_peer = bootstrap_peer(tmp / "read", 63331, "read_", env)
+    read_peer = bootstrap_read_cluster(tmp, env = env)[0]
 
     if recover_from_url is None:
         bootstrap_collection(read_peer, shards)
@@ -275,7 +314,13 @@ def bootstrap_read_peer(tmp: pathlib.Path, shards = 1, recover_from_url: str | N
 
     return read_peer
 
+def bootstrap_read_cluster(tmp: pathlib.Path, peers = 1, env = None):
+    return bootstrap_cluster(tmp / "read", 63331, "read_", env, peers)
+
 def bootstrap_peer(path: pathlib.Path, port: int, log_file_prefix = "", extra_env = None):
+    return bootstrap_cluster(path, port, log_file_prefix, extra_env)[0]
+
+def bootstrap_cluster(path: pathlib.Path, port: int, log_file_prefix = "", extra_env = None, peers = 1):
     path.mkdir(exist_ok = True)
 
     config = {
@@ -283,9 +328,9 @@ def bootstrap_peer(path: pathlib.Path, port: int, log_file_prefix = "", extra_en
         **(extra_env or {}),
     }
 
-    uris, _, _ = start_cluster(path, 1, port_seed = port, extra_env = config, log_file_prefix = log_file_prefix)
+    uris, _, _ = start_cluster(path, peers, port_seed = port, extra_env = config, log_file_prefix = log_file_prefix)
 
-    return uris[0]
+    return uris
 
 def bootstrap_collection(peer_url, shards = 1, bootstrap_points = 0):
     create_collection(
